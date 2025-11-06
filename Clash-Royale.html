@@ -1,0 +1,736 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Royale-Like — Multiplayer + Abilities</title>
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+  :root{--bg:#081224; --accent:#f6c84c; --muted:#9aa7bf}
+  html,body{height:100%; margin:0; font-family:Inter,Segoe UI,Arial; background:linear-gradient(180deg,#071021,#0b1220); color:#e6eef8}
+  .wrap{display:flex;flex-direction:column;height:100%;align-items:center;padding:12px;box-sizing:border-box}
+  header{width:100%;max-width:1200px;display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}
+  h1{font-size:18px;margin:0;color:var(--accent)}
+  .controls{display:flex;gap:12px;align-items:center}
+  .elixir{background:linear-gradient(90deg,#203b6b,#0d2b4f);padding:6px 10px;border-radius:8px;display:flex;gap:8px;align-items:center}
+  .elixir .bar{width:180px;height:12px;background:#0b213c;border-radius:6px;overflow:hidden}
+  .elixir .fill{height:100%;background:linear-gradient(90deg,#ffc857,#ff8a00);width:0}
+  .elixir .num{min-width:28px;text-align:right;color:var(--muted);font-weight:700}
+  #gameArea{background:linear-gradient(180deg,#18324a,#102233);border-radius:12px;padding:12px;box-shadow:0 6px 30px rgba(0,0,0,0.6)}
+  canvas{display:block;border-radius:8px; background:linear-gradient(#1b354f,#163045); image-rendering:pixelated}
+  .hud{display:flex;gap:8px;margin-top:10px;justify-content:space-between;align-items:center}
+  .cards{display:flex;gap:8px}
+  .card{width:120px;height:68px;background:linear-gradient(180deg,#e9f4ff10,#12243a88);border-radius:10px;padding:6px;box-sizing:border-box;display:flex;flex-direction:column;justify-content:space-between;cursor:pointer;border:2px solid transparent;touch-action:none}
+  .card.locked{opacity:.45;cursor:not-allowed}
+  .card .title{font-size:12px;color:#cfe7ff}
+  .card .cost{font-size:14px;font-weight:700;color:var(--accent)}
+  .card .desc{font-size:11px;color:var(--muted)}
+  .card.selected{box-shadow:0 0 0 3px rgba(246,200,76,0.18), inset 0 1px 0 rgba(255,255,255,0.02);border-color:rgba(246,200,76,0.25)}
+  .msg{color:var(--muted);font-size:13px}
+  .footer{margin-top:6px;color:var(--muted);font-size:12px}
+  .center{display:flex;align-items:center;justify-content:center}
+  button{background:#15324a;border:1px solid rgba(255,255,255,0.04);color:#dff0ff;padding:6px 10px;border-radius:8px;cursor:pointer}
+  .small{font-size:12px;padding:6px 8px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Royale-Like — Multiplayer + Abilities</h1>
+    <div class="controls">
+      <div class="elixir" title="Elixir">
+        <div style="font-weight:700;color:#dfefff">Elixir</div>
+        <div class="bar"><div class="fill" id="elFill"></div></div>
+        <div class="num" id="elNum">0</div>
+      </div>
+      <div class="msg" id="msg">Click or drag a card onto your side to deploy</div>
+      <button id="restartBtn" class="small">Restart (local)</button>
+      <button id="connectBtn" class="small">Connect Online</button>
+    </div>
+  </header>
+
+  <div id="gameArea">
+    <canvas id="c" width="1000" height="580"></canvas>
+    <div class="hud">
+      <div class="cards" id="cards" aria-hidden="false"></div>
+      <div style="flex:1"></div>
+      <div class="center"><div class="msg">Mode: <span id="modeTag">Local AI</span></div></div>
+    </div>
+  </div>
+
+  <div class="footer">Multiplayer: drag a card to left lanes and drop. If connected to server, you'll be paired with another browser.</div>
+</div>
+
+<script>
+/* Multiplayer Royale-like demo with drag/drop, spells, projectiles, and server relay
+   Author: ChatGPT (starter code)
+*/
+
+/* ========== CONFIG ========== */
+const CONFIG = {
+  width: 1000, height: 580,
+  laneY: { top: 160, bottom: 420 },
+  elixirMax: 10,
+  elixirRegenRate: 1.0, // per second
+  matchTime: 180,
+  towerSize: { w: 64, h: 80 },
+  serverUrl: (location.origin.startsWith('http') ? location.origin : 'http://localhost:3000').replace(/^http/, 'ws'), // ws://host:port
+  debug: false
+};
+
+/* ========== UTIL ========== */
+function rand(min,max){return Math.random()*(max-min)+min}
+function clamp(v,a,b){return Math.max(a,Math.min(b,v))}
+function now(){ return performance.now()/1000 }
+
+/* ========== CANVAS ========== */
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+canvas.width = CONFIG.width; canvas.height = CONFIG.height;
+
+/* ========== STATE ========== */
+let state = null;
+let ws = null;
+let connected = false;
+let role = 'local'; // 'local' (AI), 'paired' (multiplayer)
+let myPlayerId = 'local-' + Math.random().toString(36).slice(2,7);
+let lastTickTime = now();
+let animationId = null;
+
+function resetState(){
+  state = {
+    timeStart: now(),
+    lastTick: now(),
+    elixir: 5,
+    selectedCard: null,
+    draggingCard: null,
+    playerUnits: [],
+    opponentUnits: [],
+    projectiles: [],
+    player: {
+      towers: {
+        left: { x: 160, y: CONFIG.height/2, hp: 1400, alive:true },
+        right: { x: 320, y: CONFIG.height/2, hp: 1400, alive:true },
+        king: { x: 240, y: CONFIG.height/2, hp: 2600, alive:true }
+      },
+      crowns: 0,
+      hand: []
+    },
+    opponent: {
+      towers: {
+        left: { x: CONFIG.width-160, y: CONFIG.height/2, hp: 1400, alive:true },
+        right: { x: CONFIG.width-320, y: CONFIG.height/2, hp: 1400, alive:true },
+        king: { x: CONFIG.width-240, y: CONFIG.height/2, hp: 2600, alive:true }
+      },
+      crowns: 0,
+      hand: []
+    },
+    deck: makeDeck(),
+    matchOver: false,
+    winner: null
+  };
+  // draw 4 player hand and 3 opponent placeholders
+  for(let i=0;i<4;i++) drawCardToPlayer();
+  for(let i=0;i<3;i++) drawCardToOpponent();
+}
+
+/* ========== TEMPLATES ========== */
+const TROOP_TEMPLATES = {
+  'Swordsman': { cost: 3, hp: 420, dmg: 80, range: 20, speed: 70, attackSpeed: 0.95, size: 22, emoji:'🗡️', desc:'Melee' },
+  'Archer':    { cost: 3, hp: 210, dmg: 55, range: 160, speed: 60, attackSpeed: 1.05, size: 18, emoji:'🏹', desc:'Ranged' },
+  'Knight':    { cost: 5, hp: 900, dmg: 140, range: 24, speed: 48, attackSpeed: 1.2, size: 28, emoji:'🛡️', desc:'Tank' },
+  'Giant':     { cost: 6, hp: 1800, dmg: 170, range: 26, speed: 34, attackSpeed: 1.3, size: 38, emoji:'🗿', desc:'Targets buildings' },
+  'Bomber':    { cost: 4, hp: 260, dmg: 140, range: 20, speed: 40, attackSpeed: 1.6, size: 18, emoji:'💣', desc:'Splash (AOE)' },
+  'Healer':    { cost: 5, hp: 350, dmg: 0, range: 60, speed: 50, attackSpeed: 0.9, size: 20, emoji:'⚕️', desc:'Heals nearby units' },
+  'Musketeer': { cost: 4, hp: 300, dmg: 95, range: 220, speed: 52, attackSpeed: 1.15, size: 20, emoji:'🔫', desc:'Long projectile' },
+  'Wizard':    { cost: 5, hp: 320, dmg: 80, range: 200, speed: 46, attackSpeed: 1.3, size: 22, emoji:'🌀', desc:'Area magic' },
+  'Fireball':  { cost: 4, hp: 1, dmg: 260, range: 0, speed: 0, size: 18, emoji:'🔥', desc:'Spell (target AOE)' }
+};
+
+/* deck helper */
+function makeDeck(){
+  const names = Object.keys(TROOP_TEMPLATES);
+  const arr = [];
+  // create many copies with some weight
+  for(let i=0;i<12;i++) arr.push(names[i % names.length]);
+  return shuffle(arr);
+}
+function shuffle(a){ for(let i=a.length-1;i>0;i--){ const j=Math.floor(Math.random()*(i+1)); [a[i],a[j]]=[a[j],a[i]] } return a; }
+function drawCardToPlayer(){
+  if(state.deck.length===0) state.deck = makeDeck();
+  const name = state.deck.shift();
+  state.player.hand.push({ id:'p'+Math.random().toString(36).slice(2,8), name, template: TROOP_TEMPLATES[name] });
+}
+function drawCardToOpponent(){
+  if(state.deck.length===0) state.deck = makeDeck();
+  const name = state.deck.shift();
+  state.opponent.hand.push({ id:'o'+Math.random().toString(36).slice(2,8), name, template: TROOP_TEMPLATES[name] });
+}
+
+/* ========== GAME LOOP ========== */
+function start(){
+  resetState();
+  lastTickTime = now();
+  cancelAnimationFrame(animationId);
+  animationId = requestAnimationFrame(loop);
+  updateUI();
+}
+function loop(){
+  const t = now();
+  const dt = Math.min(0.05, t - lastTickTime);
+  tick(dt);
+  render();
+  lastTickTime = t;
+  if(!state.matchOver) animationId = requestAnimationFrame(loop);
+}
+
+/* ========== TICK ========== */
+function tick(dt){
+  // elixir regen
+  state.elixir = clamp(state.elixir + CONFIG.elixirRegenRate * dt, 0, CONFIG.elixirMax);
+
+  // AI behavior if local mode and not paired
+  if(role === 'local') simpleAIBehavior();
+
+  // update units
+  updateUnits(state.playerUnits, state.opponentUnits, dt, 'player');
+  updateUnits(state.opponentUnits, state.playerUnits, dt, 'opponent');
+
+  // projectiles update
+  updateProjectiles(dt);
+
+  // cleanup dead
+  state.playerUnits = state.playerUnits.filter(u => u.hp > 0);
+  state.opponentUnits = state.opponentUnits.filter(u => u.hp > 0);
+
+  // check tower destruction
+  checkTowerDestruction();
+
+  // match time
+  if(now() - state.timeStart >= CONFIG.matchTime){
+    finishByTime();
+  }
+
+  updateUI();
+}
+
+/* ========== UNITS/AI/PROJECTILES ========== */
+function spawnUnitLocal(side, card, targetX, targetY){
+  const templ = card.template;
+  const unit = {
+    id: (side[0] + Math.random().toString(36).slice(2,8)),
+    name: card.name,
+    template: templ,
+    hp: templ.hp,
+    x: targetX,
+    y: targetY,
+    size: templ.size,
+    attackTimer: 0,
+    owner: side,
+    lifeTime: 0
+  };
+  if(side === 'player') state.playerUnits.push(unit);
+  else state.opponentUnits.push(unit);
+}
+
+function simpleAIBehavior(){
+  // spawn decisions every 1.2s
+  state._aiTick = state._aiTick || 0;
+  state._aiTick -= 1/60;
+  if(state._aiTick > 0) return;
+  state._aiTick = 1.2;
+  // ensure opponent has hand
+  if(state.opponent.hand.length < 3) drawCardToOpponent();
+  // find playable
+  const playables = state.opponent.hand.filter(c => c.template.cost <= (state.elixir * 0.9 + 1)); // simple
+  if(playables.length === 0) return;
+  const card = playables[Math.floor(Math.random()*playables.length)];
+  const lane = Math.random() < 0.6 ? 'top' : 'bottom';
+  const y = lane === 'top' ? CONFIG.laneY.top : CONFIG.laneY.bottom;
+  const x = CONFIG.width - 180;
+  // simulate spawn with slight delay
+  spawnUnitLocal('opponent', card, x + rand(-10,10), y + rand(-6,6));
+  // remove from opponent hand and draw
+  const idx = state.opponent.hand.indexOf(card);
+  if(idx>=0) state.opponent.hand.splice(idx,1);
+  drawCardToOpponent();
+  // AI "spends" nothing on client side; elixir only for player locally
+}
+
+/* Find nearest enemy */
+function findNearestEnemy(unit, enemies){
+  let best = null;
+  for(const e of enemies){
+    const dy = Math.abs(unit.y - e.y);
+    if(dy > 120) continue;
+    const d = Math.hypot(unit.x - e.x, unit.y - e.y);
+    if(!best || d < best.dist) best = { e, dist: d };
+  }
+  return best ? best.e : null;
+}
+
+/* updateUnits handles movement, melee, ranged (projectiles), healer behavior and bomber splash */
+function updateUnits(myUnits, enemyUnits, dt, side){
+  for(const u of myUnits){
+    u.attackTimer = Math.max(0, u.attackTimer - dt);
+    // healer effect
+    if(u.name === 'Healer'){
+      // heal nearby friendly units
+      for(const f of myUnits){
+        if(f === u) continue;
+        const d = Math.hypot(f.x - u.x, f.y - u.y);
+        if(d <= 70 && f.hp < f.template.hp){
+          f.hp = Math.min(f.template.hp, f.hp + 40 * dt); // heal rate
+        }
+      }
+    }
+
+    // find target
+    let target = findNearestEnemy(u, enemyUnits);
+    // if specialized target (Giant targets towers)
+    if(u.name === 'Giant' && !target){
+      // target nearest enemy tower
+      const towers = side === 'player' ? Object.values(state.opponent.towers) : Object.values(state.player.towers);
+      target = towers.reduce((b,tw) => {
+        if(!tw.alive) return b;
+        const dy = Math.abs(u.y - tw.y);
+        if(dy > 120) return b;
+        const dist = Math.hypot(u.x - tw.x, u.y - tw.y);
+        if(!b || dist < b.dist) return {tw,dist}; return b;
+      }, null);
+      if(target) target = target.tw;
+    }
+
+    if(target){
+      const dist = Math.hypot(u.x - target.x, u.y - target.y);
+      if(dist <= u.template.range + (target.size || CONFIG.towerSize.w/2) + 4){
+        // in attack range
+        if(u.attackTimer <= 0){
+          u.attackTimer = u.template.attackSpeed;
+          if(u.name === 'Musketeer' || u.name === 'Wizard' || u.name === 'Fireball'){
+            // spawn projectile toward target
+            const proj = {
+              id: 'proj'+Math.random().toString(36).slice(2,9),
+              x: u.x, y: u.y,
+              tx: target.x, ty: target.y,
+              speed: 420,
+              dmg: u.template.dmg,
+              owner: u.owner,
+              kind: (u.name === 'Wizard' ? 'wizardBall' : (u.name === 'Musketeer' ? 'bullet' : 'fire')),
+              aoe: (u.name === 'Wizard' || u.name === 'Fireball') ? 50 : 8
+            };
+            state.projectiles.push(proj);
+          } else {
+            // deal direct damage (melee / bomber)
+            if(u.name === 'Bomber'){
+              // splash near target
+              applyAOE(target.x, target.y, 60, u.template.dmg, enemyUnits);
+            } else {
+              target.hp -= u.template.dmg;
+            }
+            u.lastHitFlash = 0.12;
+          }
+        }
+      } else {
+        // move toward target
+        const dirx = (target.x - u.x)/dist;
+        const diry = (target.y - u.y)/dist;
+        u.x += dirx * u.template.speed * dt;
+        u.y += diry * u.template.speed * dt;
+      }
+    } else {
+      // no direct target: advance toward enemy king tower center of chosen lane
+      const enemyKing = side === 'player' ? state.opponent.towers.king : state.player.towers.king;
+      const dist = Math.hypot(u.x - enemyKing.x, u.y - enemyKing.y);
+      if(dist > u.template.range + CONFIG.towerSize.w/2 + 6){
+        const dirx = (enemyKing.x - u.x)/dist;
+        const diry = (enemyKing.y - u.y)/dist;
+        u.x += dirx * u.template.speed * dt;
+        u.y += diry * u.template.speed * dt;
+      }
+    }
+    u.lifeTime = (u.lifeTime||0) + dt;
+    if(u.lifeTime > 120) u.hp = 0;
+  }
+}
+
+/* Apply area of effect damage */
+function applyAOE(x,y,radius,dmg, enemyUnits){
+  // damage units within radius
+  for(const e of enemyUnits){
+    const d = Math.hypot(e.x - x, e.y - y);
+    if(d <= radius + (e.size || 10)){
+      e.hp -= dmg;
+    }
+  }
+  // damage towers if in range
+  for(const tw of Object.values(state.player.towers).concat(Object.values(state.opponent.towers))){
+    const d = Math.hypot(tw.x - x, tw.y - y);
+    if(d <= radius + CONFIG.towerSize.w/2){
+      tw.hp -= dmg;
+    }
+  }
+}
+
+/* Projectiles */
+function updateProjectiles(dt){
+  const remove = [];
+  for(const p of state.projectiles){
+    const dx = p.tx - p.x, dy = p.ty - p.y;
+    const dist = Math.hypot(dx,dy);
+    const step = p.speed * dt;
+    if(dist <= step + 2){
+      // impact
+      applyAOE(p.tx, p.ty, p.aoe || 8, p.dmg, p.owner === 'player' ? state.opponentUnits : state.playerUnits);
+      remove.push(p);
+    } else {
+      p.x += dx/dist * step;
+      p.y += dy/dist * step;
+    }
+  }
+  // remove
+  state.projectiles = state.projectiles.filter(p => !remove.includes(p));
+}
+
+/* Tower destruction */
+function checkTowerDestruction(){
+  for(const [side, data] of [['player', state.player], ['opponent', state.opponent]]){
+    for(const [k, tw] of Object.entries(data.towers)){
+      if(tw.hp <= 0 && tw.alive){
+        tw.alive = false;
+        if(side === 'player') state.opponent.crowns++;
+        else state.player.crowns++;
+        if(k === 'king'){
+          // someone destroyed king -> end
+          finishGame(side === 'player' ? 'opponent' : 'player');
+        }
+      }
+    }
+  }
+}
+
+/* Finish */
+function finishGame(winner){
+  state.matchOver = true; state.winner = winner;
+  document.getElementById('msg').textContent = (winner === 'player' ? 'You win!' : (winner === 'opponent' ? 'Opponent wins' : 'Draw'));
+  cancelAnimationFrame(animationId);
+}
+function finishByTime(){
+  const p = state.player.crowns, o = state.opponent.crowns;
+  if(p > o) finishGame('player');
+  else if(o > p) finishGame('opponent');
+  else { state.matchOver = true; document.getElementById('msg').textContent = 'Draw'; cancelAnimationFrame(animationId); }
+}
+
+/* ========== RENDER ========== */
+function render(){
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  // background
+  ctx.fillStyle = '#0f2336';
+  ctx.fillRect(0,0,canvas.width,canvas.height);
+
+  // river band
+  ctx.fillStyle = 'rgba(255,255,255,0.02)';
+  ctx.fillRect(0, CONFIG.height/2 - 60, CONFIG.width, 120);
+
+  // towers
+  drawTower(state.player.towers.left, true);
+  drawTower(state.player.towers.right, true);
+  drawTower(state.player.towers.king, true, true);
+  drawTower(state.opponent.towers.left, false);
+  drawTower(state.opponent.towers.right, false);
+  drawTower(state.opponent.towers.king, false, true);
+
+  // units
+  for(const u of state.playerUnits) drawUnit(u);
+  for(const u of state.opponentUnits) drawUnit(u);
+
+  // projectiles
+  for(const p of state.projectiles) drawProjectile(p);
+
+  // HUD timers and counts
+  drawHUD();
+}
+
+/* draw tower */
+function drawTower(tw, playerSide, isKing=false){
+  if(!tw) return;
+  const x = tw.x, y = tw.y;
+  ctx.save(); ctx.translate(x,y);
+  ctx.fillStyle = tw.alive ? (playerSide ? '#2a6b85' : '#6b2a2a') : '#222';
+  ctx.fillRect(-CONFIG.towerSize.w/2, -CONFIG.towerSize.h/2, CONFIG.towerSize.w, CONFIG.towerSize.h);
+  ctx.font = isKing ? "30px serif" : "18px serif";
+  ctx.textAlign = "center"; ctx.textBaseline='middle';
+  ctx.fillStyle = '#fff';
+  ctx.fillText(isKing ? '👑' : (playerSide ? '🏰' : '🏯'), 0, -CONFIG.towerSize.h/2 - 20);
+  const maxHp = isKing ? 2600 : 1400;
+  const hpRatio = Math.max(0, tw.hp) / maxHp;
+  ctx.fillStyle = 'rgba(255,255,255,0.12)';
+  ctx.fillRect(-44, CONFIG.towerSize.h/2 + 8, 88, 8);
+  ctx.fillStyle = hpRatio>0.5 ? '#66ff99' : (hpRatio>0.2 ? '#ffcc33' : '#ff6b6b');
+  ctx.fillRect(-44, CONFIG.towerSize.h/2 + 8, 88*hpRatio, 8);
+  ctx.restore();
+}
+
+function drawUnit(u){
+  ctx.save(); ctx.translate(u.x, u.y);
+  // shadow
+  ctx.beginPath();
+  ctx.ellipse(0, u.size*0.75, u.size*1.0, u.size*0.45, 0, 0, Math.PI*2);
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.fillStyle = u.owner === 'player' ? '#79b6ff' : '#ffbdbd';
+  ctx.arc(0,0,u.size,0,Math.PI*2);
+  ctx.fill();
+
+  ctx.font = (u.size) + "px serif";
+  ctx.textAlign = "center"; ctx.textBaseline='middle';
+  ctx.fillStyle = '#fff';
+  ctx.fillText(u.template.emoji || '⚔️', 0, 0);
+
+  // hp bar
+  const hpRatio = Math.max(0, u.hp) / u.template.hp;
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  ctx.fillRect(-u.size, -u.size - 12, u.size*2, 6);
+  ctx.fillStyle = hpRatio>0.5 ? '#66ff99' : (hpRatio>0.2 ? '#ffcc33' : '#ff6b6b');
+  ctx.fillRect(-u.size, -u.size - 12, u.size*2*hpRatio, 6);
+
+  // flash when hitting
+  if(u.lastHitFlash > 0){
+    ctx.fillStyle = 'rgba(255,255,255,0.15)';
+    ctx.beginPath(); ctx.arc(0,0,u.size+2,0,Math.PI*2); ctx.fill();
+    u.lastHitFlash -= 0.016;
+  }
+
+  ctx.restore();
+}
+
+function drawProjectile(p){
+  ctx.save();
+  ctx.beginPath();
+  const rad = p.aoe || 6;
+  ctx.fillStyle = p.kind === 'fire' ? '#ff8a33' : (p.kind === 'wizardBall' ? '#b88fff' : '#fff');
+  ctx.arc(p.x, p.y, Math.max(4, rad/2), 0, Math.PI*2);
+  ctx.fill();
+
+  if(p.aoe && p.aoe > 12){
+    ctx.beginPath();
+    ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+    ctx.arc(p.x, p.y, p.aoe, 0, Math.PI*2);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawHUD(){
+  const elapsed = Math.floor(now() - state.timeStart);
+  const rem = Math.max(0, CONFIG.matchTime - elapsed);
+  const mm = String(Math.floor(rem/60)).padStart(2,'0'), ss = String(rem%60).padStart(2,'0');
+  ctx.font = '16px monospace'; ctx.fillStyle = '#dff0ff'; ctx.textAlign = 'left';
+  ctx.fillText(`Time: ${mm}:${ss}`, 12, 24);
+  ctx.fillText(`Crowns: You ${state.player.crowns}  Opp ${state.opponent.crowns}`, 12, 44);
+  ctx.textAlign = 'right';
+  ctx.fillText(`Units P:${state.playerUnits.length} O:${state.opponentUnits.length}`, CONFIG.width - 12, 24);
+
+  // elixir bar is handled by DOM
+}
+
+/* ========== UI / CARDS / DRAG & DROP ========== */
+const cardsEl = document.getElementById('cards');
+const elFill = document.getElementById('elFill');
+const elNum = document.getElementById('elNum');
+const msgEl = document.getElementById('msg');
+const modeTag = document.getElementById('modeTag');
+
+function updateUI(){
+  // elixir
+  const pct = (state.elixir / CONFIG.elixirMax) * 100;
+  elFill.style.width = pct + '%';
+  elNum.textContent = Math.floor(state.elixir);
+
+  // cards
+  cardsEl.innerHTML = '';
+  state.player.hand.forEach((c, idx) => {
+    const ci = document.createElement('div');
+    ci.className = 'card';
+    if(c.template.cost > state.elixir) ci.classList.add('locked');
+    if(state.selectedCard === c) ci.classList.add('selected');
+    ci.draggable = true;
+    ci.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center">
+                      <div class="title">${c.name}</div>
+                      <div class="cost">${c.template.cost}</div>
+                    </div>
+                    <div style="display:flex;justify-content:space-between;align-items:center">
+                      <div class="desc">${c.template.desc}</div>
+                      <div style="font-size:22px">${c.template.emoji}</div>
+                    </div>`;
+    // click toggles
+    ci.addEventListener('click', (e)=> {
+      if(c.template.cost > state.elixir){ msgEl.textContent = "Not enough elixir"; return; }
+      state.selectedCard = state.selectedCard === c ? null : c;
+      updateUI();
+    });
+    // drag handlers
+    ci.addEventListener('dragstart', (ev) => {
+      state.draggingCard = c;
+      try{ ev.dataTransfer.setData('text/plain', c.id); }catch(e){}
+    });
+    ci.addEventListener('touchstart', (ev) => {
+      state.draggingCard = c;
+    }, {passive:true});
+    cardsEl.appendChild(ci);
+  });
+
+  // mode tag
+  modeTag.textContent = role === 'local' ? 'Local AI' : 'Paired Online';
+}
+
+/* handle drop on canvas */
+canvas.addEventListener('dragover', (ev)=> ev.preventDefault());
+canvas.addEventListener('drop', (ev) => {
+  ev.preventDefault();
+  if(!state.draggingCard) return;
+  const rect = canvas.getBoundingClientRect();
+  const x = (ev.clientX - rect.left) * (canvas.width / rect.width);
+  const y = (ev.clientY - rect.top) * (canvas.height / rect.height);
+  attemptDeploy(state.draggingCard, x, y);
+  state.draggingCard = null;
+});
+
+canvas.addEventListener('click', (ev) => {
+  // if selectedCard use click deploy (for desktop users)
+  if(!state.selectedCard) return;
+  const rect = canvas.getBoundingClientRect();
+  const x = (ev.clientX - rect.left) * (canvas.width / rect.width);
+  const y = (ev.clientY - rect.top) * (canvas.height / rect.height);
+  attemptDeploy(state.selectedCard, x, y);
+  state.selectedCard = null;
+});
+
+/* touch drop */
+canvas.addEventListener('touchend', (ev) => {
+  if(!state.draggingCard) return;
+  const touch = ev.changedTouches[0];
+  const rect = canvas.getBoundingClientRect();
+  const x = (touch.clientX - rect.left) * (canvas.width / rect.width);
+  const y = (touch.clientY - rect.top) * (canvas.height / rect.height);
+  attemptDeploy(state.draggingCard, x, y);
+  state.draggingCard = null;
+}, {passive:false});
+
+/* Deploy rules and network send */
+function attemptDeploy(card, x, y){
+  if(state.matchOver) return;
+  // must deploy on left half
+  if(x > canvas.width/2 - 40){ msgEl.textContent = 'Deploy on your side (left)'; return; }
+  // must be in lane Y tolerance
+  const inTop = Math.abs(y - CONFIG.laneY.top) < 90;
+  const inBottom = Math.abs(y - CONFIG.laneY.bottom) < 90;
+  if(!inTop && !inBottom){ msgEl.textContent = 'Place inside lane'; return; }
+  // cost
+  if(card.template.cost > state.elixir){ msgEl.textContent = 'Not enough elixir'; return; }
+
+  // Deduct elixir locally
+  state.elixir -= card.template.cost;
+  // spawn locally immediately
+  spawnUnitLocal('player', card, x + rand(-8,8), inTop ? CONFIG.laneY.top + rand(-6,6) : CONFIG.laneY.bottom + rand(-6,6));
+  // remove card from hand and draw replacement
+  const idx = state.player.hand.indexOf(card);
+  if(idx>=0) state.player.hand.splice(idx,1);
+  drawCardToPlayer();
+
+  // If we're paired online, send action to server to inform opponent
+  if(role === 'paired' && connected && ws){
+    const msg = {
+      type: 'action',
+      action: 'spawn',
+      name: card.name,
+      x, y, playerId: myPlayerId, ts: Date.now()
+    };
+    ws.send(JSON.stringify(msg));
+  }
+  msgEl.textContent = 'Deployed!';
+}
+
+/* ========== NETWORKING (WS client) ========== */
+document.getElementById('connectBtn').addEventListener('click', ()=> {
+  if(connected){ disconnectWS(); return; }
+  connectWS();
+});
+
+function connectWS(){
+  // open WS to server
+  ws = new WebSocket(CONFIG.serverUrl.replace(/^http/, 'ws'));
+  ws.onopen = () => {
+    connected = true; document.getElementById('connectBtn').textContent = 'Disconnect'; msgEl.textContent = 'Connected — waiting to pair';
+    // join as player
+    ws.send(JSON.stringify({ type:'join', mode:'play' }));
+  };
+  ws.onmessage = (ev) => {
+    let data;
+    try { data = JSON.parse(ev.data); } catch(e){ console.warn('bad ws data', e); return; }
+    handleServerMessage(data);
+  };
+  ws.onclose = () => {
+    connected = false; ws = null; document.getElementById('connectBtn').textContent = 'Connect Online';
+    msgEl.textContent = 'Disconnected';
+    role = 'local'; modeTag.textContent = 'Local AI';
+  };
+  ws.onerror = (e) => { console.warn('ws err', e); msgEl.textContent = 'WS error'; };
+}
+
+function disconnectWS(){
+  if(ws) ws.close();
+  connected = false; ws = null;
+  document.getElementById('connectBtn').textContent = 'Connect Online';
+  role = 'local'; modeTag.textContent = 'Local AI';
+  msgEl.textContent = 'Offline (local AI)';
+}
+
+/* Server messages */
+function handleServerMessage(data){
+  if(data.type === 'hello'){ console.log('server hello'); return; }
+  if(data.type === 'waiting'){ msgEl.textContent = 'Waiting for opponent...'; return; }
+  if(data.type === 'joined'){
+    msgEl.textContent = 'Paired! Play now.';
+    role = 'paired';
+    modeTag.textContent = 'Paired Online';
+    // reset match state for fresh multiplayer session
+    start();
+    return;
+  }
+  if(data.type === 'partnerLeft'){
+    msgEl.textContent = 'Opponent disconnected. Returning to local AI.';
+    role = 'local';
+    modeTag.textContent = 'Local AI';
+    return;
+  }
+  // forwarded actions from opponent
+  if(data.type === 'action' && data.action === 'spawn'){
+    // interpret as opponent spawn
+    const name = data.name;
+    const card = { name, template: TROOP_TEMPLATES[name] || TROOP_TEMPLATES['Swordsman'] };
+    // spawn on right side mirrored X if needed; trust coordinates sent
+    const x = data.x || (CONFIG.width - 180 + rand(-6,6));
+    const y = data.y || (Math.random() < 0.5 ? CONFIG.laneY.top : CONFIG.laneY.bottom);
+    spawnUnitLocal('opponent', card, Math.min(CONFIG.width-120, x + rand(-6,6)), y + rand(-6,6));
+    // draw placeholder to opponent hand logic (not synced)
+    drawCardToOpponent();
+  }
+}
+
+/* ========== EVENTS: restart button ========== */
+document.getElementById('restartBtn').addEventListener('click', () => {
+  start();
+  // if online, notify partner? Not necessary for relay mode
+});
+
+/* ========== START GAME ========== */
+start();
+
+/* ========== INITIAL UI update interval ========== */
+setInterval(updateUI, 120);
+</script>
+</body>
+</html>
